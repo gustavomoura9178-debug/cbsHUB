@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   useChatView,
@@ -62,6 +62,7 @@ export function RoomTopBar({ onOpenMobileSidebar }: Props) {
     activeContext,
     friends,
     participants,
+    dmActiveCalls,
     inVoiceCall,
     outgoingCall,
     isWebcamActive,
@@ -76,6 +77,7 @@ export function RoomTopBar({ onOpenMobileSidebar }: Props) {
       activeContext: s.activeContext,
       friends: s.friends,
       participants: s.participants,
+      dmActiveCalls: s.dmActiveCalls,
       inVoiceCall: s.inVoiceCall,
       outgoingCall: s.outgoingCall,
       isWebcamActive: s.isWebcamActive,
@@ -85,6 +87,12 @@ export function RoomTopBar({ onOpenMobileSidebar }: Props) {
       setIsSettingsOpen: s.setIsSettingsOpen,
     })),
   );
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const cameraBusy = useMediaState((s) => s.cameraBusy);
   const screenBusy = useMediaState((s) => s.screenBusy);
@@ -144,8 +152,20 @@ export function RoomTopBar({ onOpenMobileSidebar }: Props) {
     }
   };
 
+  const activeDmCall =
+    !isRoom && activeFriend
+      ? Object.values(dmActiveCalls).find(
+          (c) =>
+            (c.channelId === activeChannelId ||
+              c.startedBy === activeFriend.id) &&
+            (c.status === "ringing" || c.status === "active") &&
+            new Date(c.expiresAt).getTime() > nowMs,
+        )
+      : undefined;
+
   return (
-    <header className="room-topbar">
+    <>
+      <header className="room-topbar">
       {onOpenMobileSidebar && (
         <Button
           variant="ghost"
@@ -583,5 +603,35 @@ export function RoomTopBar({ onOpenMobileSidebar }: Props) {
         </DropdownMenu>
       </div>
     </header>
+
+      {!isRoom && activeFriend && activeDmCall && !inVoiceCall && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 px-4 py-2 border-b border-success/30 bg-success/10 text-xs shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="size-2 rounded-full bg-success animate-pulse shrink-0" />
+            <span className="font-medium text-foreground truncate">
+              Chamada em andamento com {activeFriend.nickname}
+            </span>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() =>
+              void webrtcEngine.startOrJoinDirectCall(
+                activeDmCall.channelId || activeChannelId || "",
+                activeFriend,
+                false,
+              )
+            }
+            className="h-7 px-3 text-xs font-semibold gap-1.5 bg-success hover:bg-success/90 text-success-foreground shrink-0"
+          >
+            <PhoneCall className="size-3.5" />
+            <span>Entrar na ligação</span>
+          </Button>
+        </div>
+      )}
+    </>
   );
 }

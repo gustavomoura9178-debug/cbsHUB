@@ -51,14 +51,18 @@ export const App: React.FC = () => {
   const {
     isSettingsOpen,
     isScreenPickerOpen,
+    handoffNotice,
     setIsSettingsOpen,
     setIsScreenPickerOpen,
+    setHandoffNotice,
   } = useHubStore(
     useShallow((state) => ({
       isSettingsOpen: state.isSettingsOpen,
       isScreenPickerOpen: state.isScreenPickerOpen,
+      handoffNotice: state.handoffNotice,
       setIsSettingsOpen: state.setIsSettingsOpen,
       setIsScreenPickerOpen: state.setIsScreenPickerOpen,
+      setHandoffNotice: state.setHandoffNotice,
     })),
   );
 
@@ -252,6 +256,23 @@ export const App: React.FC = () => {
           open={updateModalOpen}
           onOpenChange={setUpdateModalOpen}
         />
+        {handoffNotice && (
+          <div
+            role="status"
+            className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 rounded-xl border border-zinc-800 bg-[#09090b]/95 px-4 py-2.5 text-xs text-zinc-100 shadow-2xl backdrop-blur-md"
+          >
+            <span className="size-2 rounded-full bg-[#12C9BD] shrink-0" />
+            <span>{handoffNotice}</span>
+            <button
+              type="button"
+              onClick={() => setHandoffNotice(null)}
+              className="text-zinc-400 hover:text-zinc-100 transition-colors cursor-pointer"
+              aria-label="Dispensar aviso"
+            >
+              ✕
+            </button>
+          </div>
+        )}
       </div>
     </TooltipProvider>
   );

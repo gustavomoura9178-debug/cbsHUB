@@ -7,6 +7,8 @@ import {
   type DbMessageRow,
   type DbRoomMessageRow,
   type DbSignalingCallRow,
+  type DbDmActiveCallRow,
+  type DbProfileRow,
   type DbOnlineStatus,
 } from "./supabase";
 import { loadCloudSettings } from "./cloudSettings";
@@ -23,6 +25,7 @@ import type {
   FriendItem,
   FriendPresenceState,
   SignalingCallData,
+  DmActiveCall,
   ActiveContext,
 } from "../types/cbshub";
 import { useVoicePreferences } from "./voicePreferences";
@@ -133,6 +136,28 @@ interface RoomMeshPresencePayload {
 }
 
 class WebRTCEngine {
+  private static initDeviceSessionId(): string {
+    const key = "cbshub-device-session-id";
+    try {
+      const existing =
+        typeof sessionStorage !== "undefined"
+          ? sessionStorage.getItem(key)
+          : null;
+      if (existing) return existing;
+      const generated =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? `pc-${crypto.randomUUID()}`
+          : `pc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      if (typeof sessionStorage !== "undefined") {
+        sessionStorage.setItem(key, generated);
+      }
+      return generated;
+    } catch {
+      return `pc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+  }
+
+  private readonly deviceSessionId: string = WebRTCEngine.initDeviceSessionId();
   private chatClock = 0;
   private roomGeneration = 0;
   private micGeneration = 0;
@@ -161,6 +186,14 @@ class WebRTCEngine {
   // Canais Supabase Realtime
   private presenceChannel: RealtimeChannel | null = null;
   private friendshipsChannel: RealtimeChannel | null = null;
+  private selfProfileChannel: RealtimeChannel | null = null;
+  private dmActiveCallsChannel: RealtimeChannel | null = null;
+  private dmCallChannel: RealtimeChannel | null = null;
+  private activeDmCallChannelId: string | null = null;
+  private dmAloneTimer: number | null = null;
+  private dmDialToneTimer: number | null = null;
+  private handoffNoticeTimer: number | null = null;
+  private seenDmRingingKeys = new Set<string>();
   private callsChannelIn: RealtimeChannel | null = null;
   private callsChannelOut: RealtimeChannel | null = null;
   private dmRealtimeChannel: RealtimeChannel | null = null;
@@ -226,6 +259,7 @@ class WebRTCEngine {
 
     await Promise.allSettled([
       this.refreshFriends(),
+      this.loadActiveDmCalls(),
       loadCloudSettings(userId),
       soundboardEngine.loadAllClips().then(() => {
         void soundboardEngine.syncCloudSounds(userId);
@@ -234,6 +268,8 @@ class WebRTCEngine {
 
     this.subscribePresence(userId);
     this.subscribeFriendships(userId);
+    this.subscribeSelfProfile(userId);
+    this.subscribeDmActiveCalls(userId);
     this.subscribeSignalingCalls(userId);
 
     // Reabre o último amigo ativo se ainda estiver na lista de amigos
@@ -275,6 +311,25 @@ class WebRTCEngine {
     if (this.friendshipsChannel) {
       void supabase.removeChannel(this.friendshipsChannel);
       this.friendshipsChannel = null;
+    }
+    if (this.selfProfileChannel) {
+      void supabase.removeChannel(this.selfProfileChannel);
+      this.selfProfileChannel = null;
+    }
+    if (this.dmActiveCallsChannel) {
+      void supabase.removeChannel(this.dmActiveCallsChannel);
+      this.dmActiveCallsChannel = null;
+    }
+    if (this.dmCallChannel) {
+      void supabase.removeChannel(this.dmCallChannel);
+      this.dmCallChannel = null;
+    }
+    this.activeDmCallChannelId = null;
+    this.clearDmCallTimers();
+    this.seenDmRingingKeys.clear();
+    if (this.handoffNoticeTimer !== null) {
+      window.clearTimeout(this.handoffNoticeTimer);
+      this.handoffNoticeTimer = null;
     }
     if (this.callsChannelIn) {
       void supabase.removeChannel(this.callsChannelIn);
@@ -726,9 +781,20 @@ class WebRTCEngine {
     }
 
     this.currentRoomSlug = channelId;
+    const friendWithChannel: FriendItem = { ...friend, channelId };
+    const currentFriends = useHubStore.getState().friends;
+    if (currentFriends.some((f) => f.id === friend.id && f.channelId !== channelId)) {
+      useHubStore
+        .getState()
+        .setFriends(
+          currentFriends.map((f) =>
+            f.id === friend.id ? { ...f, channelId } : f,
+          ),
+        );
+    }
     useHubStore
       .getState()
-      .setActiveContext({ type: "dm", channelId, friend });
+      .setActiveContext({ type: "dm", channelId, friend: friendWithChannel });
     useHubStore.getState().setMessages([]);
     useHubStore
       .getState()
@@ -898,6 +964,7 @@ class WebRTCEngine {
       });
 
       await Promise.allSettled([
+        this.claimActiveVoiceDevice(`room:${this.activeRoomMeta.slug}`),
         this.trackPresence(),
         this.trackRoomMeshPresence(),
       ]);
@@ -2592,7 +2659,517 @@ class WebRTCEngine {
     });
   }
 
-  public async startDirectCall(
+  /* ========================================================================= */
+  /* HANDOFF EXCLUSIVO POR CONTA (PC <-> iPhone) & DM PERSISTENTE              */
+  /* ========================================================================= */
+
+  private async claimActiveVoiceDevice(contextKey: string): Promise<void> {
+    const userId = useHubStore.getState().authUserId;
+    if (!userId) return;
+    try {
+      await supabase
+        .from("profiles")
+        .update({
+          active_device_id: this.deviceSessionId,
+          active_call_context: contextKey,
+          active_call_updated_at: new Date().toISOString(),
+        })
+        .eq("id", userId);
+    } catch {
+      /* ignore transient network errors */
+    }
+  }
+
+  private async releaseActiveVoiceDevice(): Promise<void> {
+    const userId = useHubStore.getState().authUserId;
+    if (!userId) return;
+    try {
+      await supabase
+        .from("profiles")
+        .update({
+          active_device_id: null,
+          active_call_context: null,
+          active_call_updated_at: new Date().toISOString(),
+        })
+        .eq("id", userId)
+        .eq("active_device_id", this.deviceSessionId);
+    } catch {
+      /* ignore transient network errors */
+    }
+  }
+
+  private subscribeSelfProfile(userId: string): void {
+    if (this.selfProfileChannel) {
+      void supabase.removeChannel(this.selfProfileChannel);
+      this.selfProfileChannel = null;
+    }
+
+    this.selfProfileChannel = supabase
+      .channel(`self-profile:${userId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "profiles",
+          filter: `id=eq.${userId}`,
+        },
+        (payload) => {
+          const row = payload.new as Partial<DbProfileRow> | undefined;
+          if (!row) return;
+          const incomingDeviceId = row.active_device_id;
+          const state = useHubStore.getState();
+          const inLocalCall =
+            state.inVoiceCall ||
+            Boolean(this.dmCallChannel) ||
+            Boolean(state.outgoingCall);
+          if (
+            inLocalCall &&
+            typeof incomingDeviceId === "string" &&
+            incomingDeviceId.length > 0 &&
+            incomingDeviceId !== this.deviceSessionId
+          ) {
+            this.leaveVoiceCall({ skipProfileClear: true });
+            if (this.roomMeshChannel) {
+              void this.roomMeshChannel.untrack().catch(() => {});
+            }
+            useHubStore
+              .getState()
+              .setHandoffNotice("Chamada transferida para outro dispositivo.");
+            if (this.handoffNoticeTimer !== null) {
+              window.clearTimeout(this.handoffNoticeTimer);
+            }
+            this.handoffNoticeTimer = window.setTimeout(() => {
+              this.handoffNoticeTimer = null;
+              useHubStore.getState().setHandoffNotice(null);
+            }, 6000);
+          }
+        },
+      )
+      .subscribe();
+  }
+
+  private mapDmActiveCallRow(row: DbDmActiveCallRow): DmActiveCall {
+    return {
+      channelId: row.channel_id,
+      startedBy: row.started_by,
+      status: row.status,
+      expiresAt: row.expires_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private isDmCallAlive(call: { status: string; expiresAt?: string; expires_at?: string } | null | undefined): boolean {
+    if (!call) return false;
+    if (call.status !== "ringing" && call.status !== "active") return false;
+    const exp = call.expiresAt ?? call.expires_at;
+    if (!exp) return false;
+    const ms = new Date(exp).getTime();
+    return Number.isFinite(ms) && ms > Date.now();
+  }
+
+  private async loadActiveDmCalls(): Promise<void> {
+    const { data, error } = await supabase
+      .from("dm_active_calls")
+      .select("*")
+      .in("status", ["ringing", "active"])
+      .gt("expires_at", new Date().toISOString());
+
+    if (error || !data) return;
+
+    const map: Record<string, DmActiveCall> = {};
+    for (const row of data) {
+      if (this.isDmCallAlive(row)) {
+        map[row.channel_id] = this.mapDmActiveCallRow(row);
+      }
+    }
+    useHubStore.getState().setDmActiveCalls(map);
+  }
+
+  private subscribeDmActiveCalls(userId: string): void {
+    if (this.dmActiveCallsChannel) {
+      void supabase.removeChannel(this.dmActiveCallsChannel);
+      this.dmActiveCallsChannel = null;
+    }
+
+    this.dmActiveCallsChannel = supabase
+      .channel(`dm-active-calls:${userId}`)
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "dm_active_calls" },
+        (payload) => {
+          if (payload.eventType === "DELETE") {
+            const oldRow = payload.old as Partial<DbDmActiveCallRow> | undefined;
+            if (oldRow?.channel_id) {
+              useHubStore.getState().removeDmActiveCall(oldRow.channel_id);
+              const incoming = useHubStore.getState().incomingCall;
+              if (incoming?.channelId === oldRow.channel_id) {
+                sounds.stopRingtone();
+                useHubStore.getState().setIncomingCall(null);
+              }
+            }
+            return;
+          }
+
+          const row = payload.new as DbDmActiveCallRow | undefined;
+          if (!row?.channel_id) return;
+
+          const mapped = this.mapDmActiveCallRow(row);
+          if (!this.isDmCallAlive(mapped)) {
+            useHubStore.getState().removeDmActiveCall(mapped.channelId);
+            const incoming = useHubStore.getState().incomingCall;
+            if (incoming?.channelId === mapped.channelId) {
+              sounds.stopRingtone();
+              useHubStore.getState().setIncomingCall(null);
+            }
+            return;
+          }
+
+          useHubStore.getState().upsertDmActiveCall(mapped);
+
+          // Notifica toque inicial caso outro usuário tenha iniciado uma ligação 'ringing'
+          const state = useHubStore.getState();
+          if (
+            mapped.status === "ringing" &&
+            mapped.startedBy !== userId &&
+            this.activeDmCallChannelId !== mapped.channelId &&
+            !state.inVoiceCall
+          ) {
+            const ringKey = `${mapped.channelId}:${mapped.updatedAt}`;
+            if (!this.seenDmRingingKeys.has(ringKey)) {
+              this.seenDmRingingKeys.add(ringKey);
+              void this.triggerDmIncomingAlert(mapped);
+            }
+          }
+        },
+      )
+      .subscribe();
+  }
+
+  private async triggerDmIncomingAlert(call: DmActiveCall): Promise<void> {
+    const state = useHubStore.getState();
+    const userId = state.authUserId;
+    if (!userId || state.inVoiceCall) return;
+    if (state.incomingCall?.channelId === call.channelId) return;
+
+    const summary = await this.resolvePeerProfileSummary(call.startedBy);
+    const incomingData: SignalingCallData = {
+      id: `dm:${call.channelId}`,
+      channelId: call.channelId,
+      caller_id: call.startedBy,
+      receiver_id: userId,
+      caller_peer_id: null,
+      receiver_peer_id: null,
+      status: "calling",
+      created_at: call.updatedAt,
+      updated_at: call.updatedAt,
+      peerNickname: summary.nickname,
+      peerAvatarColor: summary.avatarColor,
+    };
+
+    useHubStore.getState().setIncomingCall(incomingData);
+    sounds.startRingtone();
+
+    if (this.incomingCallTimer !== null) {
+      window.clearTimeout(this.incomingCallTimer);
+    }
+    this.incomingCallTimer = window.setTimeout(() => {
+      const current = useHubStore.getState().incomingCall;
+      if (current?.channelId === call.channelId) {
+        sounds.stopRingtone();
+        useHubStore.getState().setIncomingCall(null);
+      }
+    }, 30_000);
+
+    notifyNative({
+      id: `dm-call-${call.channelId}-${Date.now()}`,
+      kind: "call",
+      title: `${summary.nickname} está ligando`,
+      body: "Clique para entrar na ligação direta no cbsHUB.",
+    });
+  }
+
+  private clearDmCallTimers(): void {
+    if (this.dmAloneTimer !== null) {
+      window.clearTimeout(this.dmAloneTimer);
+      this.dmAloneTimer = null;
+    }
+    if (this.dmDialToneTimer !== null) {
+      window.clearTimeout(this.dmDialToneTimer);
+      this.dmDialToneTimer = null;
+    }
+  }
+
+  private scheduleDmAloneTimeout(channelId: string): void {
+    if (this.dmAloneTimer !== null) {
+      window.clearTimeout(this.dmAloneTimer);
+    }
+    this.dmAloneTimer = window.setTimeout(() => {
+      this.dmAloneTimer = null;
+      if (
+        this.activeDmCallChannelId === channelId &&
+        useHubStore.getState().inVoiceCall &&
+        this.countOtherUsersInDmCall() === 0
+      ) {
+        void supabase
+          .from("dm_active_calls")
+          .update({
+            status: "ended",
+            updated_at: new Date().toISOString(),
+          })
+          .eq("channel_id", channelId);
+        useHubStore.getState().removeDmActiveCall(channelId);
+        this.leaveVoiceCall("manual_leave");
+      }
+    }, 180_000);
+  }
+
+  private countOtherUsersInDmCall(): number {
+    if (!this.dmCallChannel) return 0;
+    const userId = useHubStore.getState().authUserId;
+    const raw = this.dmCallChannel.presenceState<RoomMeshPresencePayload>();
+    const others = new Set<string>();
+    for (const [key, entries] of Object.entries(raw)) {
+      const latest = entries[entries.length - 1];
+      const uid = latest?.userId || key;
+      if (uid && uid !== userId) {
+        others.add(uid);
+      }
+    }
+    return others.size;
+  }
+
+  private subscribeDmCallMesh(
+    channelId: string,
+    userId: string,
+    friend: FriendItem,
+  ): void {
+    if (this.dmCallChannel) {
+      void supabase.removeChannel(this.dmCallChannel);
+      this.dmCallChannel = null;
+    }
+
+    const channel = supabase.channel(`dm-call:${channelId}`, {
+      config: { presence: { key: userId } },
+    });
+
+    channel
+      .on("presence", { event: "sync" }, () => {
+        this.syncDmCallMeshState(channelId, friend);
+      })
+      .on("presence", { event: "join" }, () => {
+        this.syncDmCallMeshState(channelId, friend);
+      })
+      .on("presence", { event: "leave" }, () => {
+        this.syncDmCallMeshState(channelId, friend);
+      })
+      .subscribe(async (status) => {
+        if (status === "SUBSCRIBED" && this.activeDmCallChannelId === channelId) {
+          await this.trackDmCallPresence();
+          this.syncDmCallMeshState(channelId, friend);
+        }
+      });
+
+    this.dmCallChannel = channel;
+  }
+
+  private async trackDmCallPresence(): Promise<void> {
+    if (!this.dmCallChannel || !this.activeDmCallChannelId || !this.cloudSessionUserId) {
+      return;
+    }
+    const state = useHubStore.getState();
+    const payload: RoomMeshPresencePayload = {
+      userId: this.cloudSessionUserId,
+      peerId: this.localPeer?.id || "",
+      nickname: state.nickname,
+      avatarColor: state.avatarColor,
+      inVoiceCall: state.inVoiceCall,
+      isMuted: state.isMuted,
+      isDeafened: state.isDeafened,
+      isVideoEnabled: state.isWebcamActive,
+      isScreenSharing: state.isScreenSharing,
+    };
+    try {
+      await this.dmCallChannel.track(payload);
+    } catch {
+      /* ignore during reconnect */
+    }
+  }
+
+  private syncDmCallMeshState(channelId: string, friend: FriendItem): void {
+    if (!this.dmCallChannel || this.activeDmCallChannelId !== channelId) return;
+    const state = useHubStore.getState();
+    const userId = state.authUserId;
+    if (!userId || !state.inVoiceCall) return;
+
+    const raw = this.dmCallChannel.presenceState<RoomMeshPresencePayload>();
+    const byUserId = new Map<string, RoomMeshPresencePayload>();
+
+    for (const [key, entries] of Object.entries(raw)) {
+      const latest = entries[entries.length - 1];
+      if (!latest) continue;
+      const uid = latest.userId || key;
+      if (!uid || uid === userId) continue;
+      byUserId.set(uid, { ...latest, userId: uid });
+    }
+
+    // Remove sessões antigas se o amigo saiu ou trocou de peerId
+    for (const session of [...this.sessions.values()]) {
+      const remoteEntry = session.clientId
+        ? byUserId.get(session.clientId)
+        : undefined;
+      if (
+        !remoteEntry ||
+        (remoteEntry.peerId && session.peerId !== remoteEntry.peerId)
+      ) {
+        this.finalizePeerDisconnected(session);
+      }
+    }
+
+    const existingByUser = new Map<string, Participant>();
+    for (const p of Object.values(useHubStore.getState().participants)) {
+      if (p.clientId) existingByUser.set(p.clientId, p);
+    }
+
+    const nextParticipants: Record<string, Participant> = {};
+    const localKey = this.localPeer?.id || `local:${userId}`;
+    const existingLocal = existingByUser.get(userId);
+    nextParticipants[localKey] = {
+      profile: existingLocal?.profile ?? null,
+      peerId: localKey,
+      clientId: userId,
+      nickname: state.nickname,
+      avatarColor: state.avatarColor,
+      isLocal: true,
+      inVoiceCall: true,
+      isMuted: state.isMuted,
+      isDeafened: state.isDeafened,
+      isSpeaking: state.isLocalSpeaking,
+      isWebcamActive: state.isWebcamActive,
+      isScreenSharing: state.isScreenSharing,
+      screenQualityLabel: existingLocal?.screenQualityLabel,
+      activeSoundEffect: existingLocal?.activeSoundEffect ?? null,
+    };
+
+    let remoteJoined = false;
+    let remoteLeft = false;
+
+    for (const [uid, prev] of existingByUser.entries()) {
+      if (uid === userId) continue;
+      if (prev.inVoiceCall && !byUserId.has(uid)) {
+        remoteLeft = true;
+      }
+    }
+
+    for (const [uid, entry] of byUserId.entries()) {
+      const activeSession = [...this.sessions.values()].find(
+        (s) => s.clientId === uid,
+      );
+      const prev = existingByUser.get(uid);
+      const participantKey =
+        entry.peerId ||
+        activeSession?.peerId ||
+        (prev?.peerId && !prev.peerId.startsWith("presence:")
+          ? prev.peerId
+          : `presence:${uid}`);
+      if (!prev?.inVoiceCall) {
+        remoteJoined = true;
+      }
+      this.directRemoteUserId = uid;
+      if (entry.peerId) {
+        this.directRemotePeerId = entry.peerId;
+      }
+      nextParticipants[participantKey] = {
+        profile: prev?.profile ?? null,
+        peerId: participantKey,
+        clientId: uid,
+        nickname: entry.nickname || prev?.nickname || friend.nickname,
+        avatarColor: entry.avatarColor || prev?.avatarColor || friend.avatarColor,
+        isLocal: false,
+        inVoiceCall: true,
+        isMuted: Boolean(entry.isMuted),
+        isDeafened: Boolean(entry.isDeafened),
+        isSpeaking: prev?.isSpeaking ?? false,
+        isWebcamActive: Boolean(entry.isVideoEnabled),
+        isScreenSharing: Boolean(entry.isScreenSharing),
+        screenQualityLabel: prev?.screenQualityLabel,
+        rttMs: prev?.rttMs,
+        activeSoundEffect: prev?.activeSoundEffect ?? null,
+      };
+    }
+
+    useHubStore.getState().setParticipants(nextParticipants);
+
+    if (byUserId.size > 0) {
+      // Amigo entrou: cancela timeout de 3 min sozinho, para tom de discagem e marca status = 'active'
+      this.clearDmCallTimers();
+      sounds.stopRingtone();
+      useHubStore.getState().setOutgoingCall(null);
+      if (remoteJoined) sounds.playJoin();
+
+      const currentActive = useHubStore.getState().dmActiveCalls[channelId];
+      if (!currentActive || currentActive.status !== "active") {
+        const nowIso = new Date().toISOString();
+        const nextExp = new Date(Date.now() + 180_000).toISOString();
+        void supabase
+          .from("dm_active_calls")
+          .update({
+            status: "active",
+            expires_at: nextExp,
+            updated_at: nowIso,
+          })
+          .eq("channel_id", channelId);
+      }
+    } else {
+      if (remoteLeft) {
+        sounds.playLeave();
+      }
+      if (this.dmAloneTimer === null) {
+        this.scheduleDmAloneTimeout(channelId);
+      }
+    }
+
+    // Fecha malha PeerJS (DataConnection + Voz/Vídeo/Tela)
+    if (this.localPeer && !this.localPeer.destroyed && this.localPeer.open) {
+      for (const entry of byUserId.values()) {
+        if (!entry.peerId || entry.peerId === this.localPeer.id) continue;
+        this.connectToPeer(entry.peerId, entry.userId, entry.nickname);
+
+        const session = this.sessions.get(entry.peerId);
+        if (session && state.inVoiceCall) {
+          if (!session.voiceCall) {
+            if ((this.localPeer.id || "") < session.peerId) {
+              this.initiateVoiceCallWithPeer(session);
+            } else {
+              const targetSession = session;
+              window.setTimeout(() => {
+                if (
+                  useHubStore.getState().inVoiceCall &&
+                  this.sessions.get(targetSession.peerId) === targetSession &&
+                  !targetSession.voiceCall
+                ) {
+                  this.initiateVoiceCallWithPeer(targetSession);
+                }
+              }, 700);
+            }
+          }
+          if (this.localWebcamStream && !session.outgoingWebcam) {
+            this.initiateWebcamCallWithPeer(session);
+          }
+          if (
+            state.isScreenSharing &&
+            this.localScreenStream &&
+            !session.outgoingScreen
+          ) {
+            this.initiateScreenCallWithPeer(session);
+          }
+        }
+      }
+    }
+  }
+
+  public async startOrJoinDirectCall(
+    channelId: string,
     friend: FriendItem,
     withVideo = false,
   ): Promise<void> {
@@ -2600,23 +3177,45 @@ class WebRTCEngine {
     const userId = initialState.authUserId;
     if (!userId) throw new Error("Usuário não autenticado.");
 
-    if (initialState.activeContext?.type === "room") {
-      this.leaveRoom();
+    if (this.activeDmCallChannelId === channelId && initialState.inVoiceCall) {
+      return;
     }
 
-    const state = useHubStore.getState();
-    if (state.inVoiceCall || state.outgoingCall || this.joiningVoice) return;
+    if (initialState.activeContext?.type === "room") {
+      this.leaveRoom();
+    } else if (initialState.inVoiceCall) {
+      this.leaveVoiceCall("manual_leave");
+    }
 
+    if (this.joiningVoice) return;
     this.joiningVoice = true;
     this.clearMicRecovery();
-    this.pendingOutgoingVideo = withVideo;
+    this.clearIncomingCallTimer();
+    sounds.stopRingtone();
+    useHubStore.getState().setIncomingCall(null);
 
     try {
-      await this.openDirectMessage(friend);
+      let resolvedChannelId = channelId;
+      if (
+        !resolvedChannelId ||
+        useHubStore.getState().activeChannelId !== resolvedChannelId
+      ) {
+        resolvedChannelId = await this.openDirectMessage(friend);
+      }
+
+      const { data: existingCall } = await supabase
+        .from("dm_active_calls")
+        .select("*")
+        .eq("channel_id", resolvedChannelId)
+        .maybeSingle();
+
+      const joiningExisting = this.isDmCallAlive(existingCall);
+
       await this.setupLocalMicrophone();
-      const callerPeerId = await this.ensureLocalPeer(userId);
+      const localPeerId = await this.ensureLocalPeer(userId);
 
       this.recoveryCancelled = false;
+      this.activeDmCallChannelId = resolvedChannelId;
       this.directRemoteUserId = friend.id;
       this.directRemotePeerId = null;
 
@@ -2624,66 +3223,98 @@ class WebRTCEngine {
       useHubStore.getState().setInVoiceCall(true);
       const latest = useHubStore.getState();
       latest.setCallStageMode("grid");
-      const nextParticipants = { ...latest.participants };
-      const existingLocal = nextParticipants[callerPeerId];
-      nextParticipants[callerPeerId] = {
-        profile: existingLocal?.profile ?? null,
-        peerId: callerPeerId,
-        clientId: userId,
-        nickname: latest.nickname,
-        avatarColor: latest.avatarColor,
-        isLocal: true,
-        inVoiceCall: true,
-        isMuted: latest.isMuted,
-        isDeafened: latest.isDeafened,
-        isSpeaking: existingLocal?.isSpeaking ?? false,
-        isWebcamActive: latest.isWebcamActive,
-        isScreenSharing: latest.isScreenSharing,
-        activeSoundEffect: existingLocal?.activeSoundEffect ?? null,
-      };
-      nextParticipants[`calling:${friend.id}`] = {
-        profile: null,
-        peerId: `calling:${friend.id}`,
-        clientId: friend.id,
-        nickname: friend.nickname,
-        avatarColor: friend.avatarColor,
-        isLocal: false,
-        inVoiceCall: true,
-        isMuted: false,
-        isDeafened: false,
-        isSpeaking: false,
-        isWebcamActive: false,
-        isScreenSharing: false,
-        activeSoundEffect: null,
-      };
-      latest.setParticipants(nextParticipants);
-      await this.trackPresence();
+      latest.setParticipants({
+        [localPeerId]: {
+          profile: null,
+          peerId: localPeerId,
+          clientId: userId,
+          nickname: latest.nickname,
+          avatarColor: latest.avatarColor,
+          isLocal: true,
+          inVoiceCall: true,
+          isMuted: latest.isMuted,
+          isDeafened: latest.isDeafened,
+          isSpeaking: latest.isLocalSpeaking,
+          isWebcamActive: latest.isWebcamActive,
+          isScreenSharing: latest.isScreenSharing,
+          activeSoundEffect: null,
+        },
+      });
 
-      const { data: callRow, error } = await supabase
-        .from("signaling_calls")
-        .insert({
-          caller_id: userId,
-          receiver_id: friend.id,
-          caller_peer_id: callerPeerId,
-          status: "calling",
-        })
-        .select()
-        .single();
+      await Promise.allSettled([
+        this.claimActiveVoiceDevice(`dm:${resolvedChannelId}`),
+        this.trackPresence(),
+      ]);
 
-      if (error || !callRow) {
-        throw new Error(error?.message || "Erro ao iniciar sinalização de chamada.");
+      const nowIso = new Date().toISOString();
+      const expiresIso = new Date(Date.now() + 180_000).toISOString();
+
+      if (joiningExisting) {
+        await supabase
+          .from("dm_active_calls")
+          .update({
+            status: "active",
+            expires_at: expiresIso,
+            updated_at: nowIso,
+          })
+          .eq("channel_id", resolvedChannelId);
+
+        useHubStore.getState().upsertDmActiveCall({
+          channelId: resolvedChannelId,
+          startedBy: existingCall!.started_by,
+          status: "active",
+          expiresAt: expiresIso,
+          updatedAt: nowIso,
+        });
+        sounds.playJoin();
+      } else {
+        const { error: upsertErr } = await supabase
+          .from("dm_active_calls")
+          .upsert(
+            {
+              channel_id: resolvedChannelId,
+              started_by: userId,
+              status: "ringing",
+              expires_at: expiresIso,
+              updated_at: nowIso,
+            },
+            { onConflict: "channel_id" },
+          );
+        if (upsertErr) {
+          throw new Error(upsertErr.message);
+        }
+
+        useHubStore.getState().upsertDmActiveCall({
+          channelId: resolvedChannelId,
+          startedBy: userId,
+          status: "ringing",
+          expiresAt: expiresIso,
+          updatedAt: nowIso,
+        });
+
+        sounds.startDialTone();
+        if (this.dmDialToneTimer !== null) {
+          window.clearTimeout(this.dmDialToneTimer);
+        }
+        this.dmDialToneTimer = window.setTimeout(() => {
+          this.dmDialToneTimer = null;
+          sounds.stopRingtone();
+        }, 30_000);
       }
 
-      const outgoing: SignalingCallData = {
-        ...callRow,
-        peerNickname: friend.nickname,
-        peerAvatarColor: friend.avatarColor,
-        withVideo,
-      };
-      useHubStore.getState().setOutgoingCall(outgoing);
-      useHubStore.getState().setActiveCallId(callRow.id);
-      sounds.startDialTone();
+      this.subscribeDmCallMesh(resolvedChannelId, userId, friend);
+      this.scheduleDmAloneTimeout(resolvedChannelId);
+
+      if (withVideo && !useHubStore.getState().isWebcamActive) {
+        await this.toggleWebcam();
+      }
     } catch (err) {
+      this.clearDmCallTimers();
+      if (this.dmCallChannel) {
+        void supabase.removeChannel(this.dmCallChannel);
+        this.dmCallChannel = null;
+      }
+      this.activeDmCallChannelId = null;
       this.cleanupDirectCallLocalState();
       mediaError("Chamada direta", err);
     } finally {
@@ -2691,11 +3322,42 @@ class WebRTCEngine {
     }
   }
 
+  public async startDirectCall(
+    friend: FriendItem,
+    withVideo = false,
+  ): Promise<void> {
+    const channelId =
+      friend.channelId ||
+      (useHubStore.getState().activeFriend?.id === friend.id
+        ? useHubStore.getState().activeChannelId
+        : null) ||
+      (await this.openDirectMessage(friend));
+    await this.startOrJoinDirectCall(channelId, friend, withVideo);
+  }
+
   public async acceptIncomingCall(): Promise<void> {
     const initialState = useHubStore.getState();
     const call = initialState.incomingCall;
     const userId = initialState.authUserId;
     if (!call || !userId || this.joiningVoice) return;
+
+    if (call.channelId) {
+      const friend =
+        initialState.friends.find((f) => f.id === call.caller_id) ||
+        ({
+          friendshipId: "",
+          id: call.caller_id,
+          nickname: call.peerNickname || "Amigo",
+          avatarColor: call.peerAvatarColor || "#6eddbd",
+          onlineStatus: "online",
+          presence: "in_call",
+          status: "accepted",
+          direction: "incoming",
+          channelId: call.channelId,
+        } as FriendItem);
+      await this.startOrJoinDirectCall(call.channelId, friend, Boolean(call.withVideo));
+      return;
+    }
 
     this.clearIncomingCallTimer();
     sounds.stopRingtone();
@@ -2809,7 +3471,7 @@ class WebRTCEngine {
     this.clearIncomingCallTimer();
     sounds.stopRingtone();
     useHubStore.getState().setIncomingCall(null);
-    if (!call) return;
+    if (!call || call.channelId) return;
 
     await supabase
       .from("signaling_calls")
@@ -2835,14 +3497,50 @@ class WebRTCEngine {
   }
 
   public leaveVoiceCall(
-    reason: "manual_leave" | "microphone_ended" = "manual_leave",
+    reasonOrOpts:
+      | "manual_leave"
+      | "microphone_ended"
+      | { reason?: "manual_leave" | "microphone_ended"; skipProfileClear?: boolean } = "manual_leave",
   ): void {
+    const reason =
+      typeof reasonOrOpts === "string"
+        ? reasonOrOpts
+        : (reasonOrOpts.reason ?? "manual_leave");
+    const skipProfileClear =
+      typeof reasonOrOpts === "object" && Boolean(reasonOrOpts.skipProfileClear);
+
     endCallDiagnostics(reason);
     const state = useHubStore.getState();
+
+    if (!skipProfileClear) {
+      void this.releaseActiveVoiceDevice();
+    }
 
     if (state.activeContext?.type === "room") {
       this.cleanupRoomVoiceOnly();
       return;
+    }
+
+    this.clearDmCallTimers();
+    const dmChannelId = this.activeDmCallChannelId;
+    const otherUsersCount = this.countOtherUsersInDmCall();
+
+    if (this.dmCallChannel) {
+      void this.dmCallChannel.untrack().catch(() => {});
+      void supabase.removeChannel(this.dmCallChannel);
+      this.dmCallChannel = null;
+    }
+    this.activeDmCallChannelId = null;
+
+    if (dmChannelId && otherUsersCount === 0) {
+      void supabase
+        .from("dm_active_calls")
+        .update({
+          status: "ended",
+          updated_at: new Date().toISOString(),
+        })
+        .eq("channel_id", dmChannelId);
+      useHubStore.getState().removeDmActiveCall(dmChannelId);
     }
 
     const callId = state.activeCallId || state.outgoingCall?.id;
@@ -2850,7 +3548,7 @@ class WebRTCEngine {
     sounds.stopRingtone();
     this.pendingOutgoingVideo = false;
 
-    if (callId) {
+    if (callId && !callId.startsWith("dm:")) {
       const nextStatus = state.outgoingCall ? "rejected" : "ended";
       void supabase
         .from("signaling_calls")
@@ -4461,6 +5159,9 @@ class WebRTCEngine {
   private broadcastLocalState(): void {
     if (this.activeRoomMeta) {
       void this.trackRoomMeshPresence();
+    }
+    if (this.dmCallChannel && this.activeDmCallChannelId) {
+      void this.trackDmCallPresence();
     }
     if (!this.localPeer) return;
     const state = useHubStore.getState();

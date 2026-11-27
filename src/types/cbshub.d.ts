@@ -112,9 +112,18 @@ export interface SignalingCallData {
   status: "calling" | "accepted" | "rejected" | "ended";
   created_at: string;
   updated_at: string;
+  channelId?: string;
   peerNickname?: string;
   peerAvatarColor?: string;
   withVideo?: boolean;
+}
+
+export interface DmActiveCall {
+  channelId: string;
+  startedBy: string;
+  status: "ringing" | "active" | "ended";
+  expiresAt: string;
+  updatedAt: string;
 }
 
 export type ActiveContext =

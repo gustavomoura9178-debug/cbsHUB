@@ -10,7 +10,21 @@ export type DbProfileRow = {
   custom_status: string | null;
   custom_avatar_url: string | null;
   banner_url: string | null;
+  active_device_id: string | null;
+  active_call_context: string | null;
+  active_call_updated_at: string | null;
   created_at: string;
+  updated_at: string;
+};
+
+export type DbDmActiveCallStatus = "ringing" | "active" | "ended";
+
+export type DbDmActiveCallRow = {
+  channel_id: string;
+  started_by: string;
+  status: DbDmActiveCallStatus;
+  expires_at: string;
+  created_at?: string;
   updated_at: string;
 };
 
@@ -114,6 +128,9 @@ export type Database = {
           custom_status?: string | null;
           custom_avatar_url?: string | null;
           banner_url?: string | null;
+          active_device_id?: string | null;
+          active_call_context?: string | null;
+          active_call_updated_at?: string | null;
         };
         Update: {
           nickname?: string;
@@ -122,6 +139,26 @@ export type Database = {
           custom_status?: string | null;
           custom_avatar_url?: string | null;
           banner_url?: string | null;
+          active_device_id?: string | null;
+          active_call_context?: string | null;
+          active_call_updated_at?: string | null;
+          updated_at?: string;
+        };
+        Relationships: [];
+      };
+      dm_active_calls: {
+        Row: DbDmActiveCallRow;
+        Insert: {
+          channel_id: string;
+          started_by: string;
+          status?: DbDmActiveCallStatus;
+          expires_at: string;
+          updated_at?: string;
+        };
+        Update: {
+          started_by?: string;
+          status?: DbDmActiveCallStatus;
+          expires_at?: string;
           updated_at?: string;
         };
         Relationships: [];

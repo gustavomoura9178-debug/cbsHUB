@@ -57,6 +57,7 @@ import type {
   UserOnlineStatus,
   FriendItem,
   SignalingCallData,
+  DmActiveCall,
   ActiveContext,
   RoomInviteNotice,
   AppUpdateState,
@@ -131,6 +132,8 @@ export interface HubState {
   incomingCall: SignalingCallData | null;
   outgoingCall: SignalingCallData | null;
   activeCallId: string | null;
+  dmActiveCalls: Record<string, DmActiveCall>;
+  handoffNotice: string | null;
   roomInvites: RoomInviteNotice[];
   appUpdate: AppUpdateState;
 
@@ -226,6 +229,10 @@ export interface HubState {
   setIncomingCall: (call: SignalingCallData | null) => void;
   setOutgoingCall: (call: SignalingCallData | null) => void;
   setActiveCallId: (callId: string | null) => void;
+  setDmActiveCalls: (calls: Record<string, DmActiveCall>) => void;
+  upsertDmActiveCall: (call: DmActiveCall) => void;
+  removeDmActiveCall: (channelId: string) => void;
+  setHandoffNotice: (notice: string | null) => void;
   addRoomInvite: (invite: RoomInviteNotice) => void;
   removeRoomInvite: (id: string) => void;
   setAppUpdate: (patch: Partial<AppUpdateState>) => void;
@@ -318,6 +325,8 @@ export const useHubStore = create<HubState>()(
       incomingCall: null,
       outgoingCall: null,
       activeCallId: null,
+      dmActiveCalls: {},
+      handoffNotice: null,
       roomInvites: [],
       appUpdate: { status: 'idle' },
 
@@ -474,6 +483,28 @@ export const useHubStore = create<HubState>()(
       setIncomingCall: (incomingCall) => set({ incomingCall }),
       setOutgoingCall: (outgoingCall) => set({ outgoingCall }),
       setActiveCallId: (activeCallId) => set({ activeCallId }),
+      setDmActiveCalls: (dmActiveCalls) => set({ dmActiveCalls }),
+      upsertDmActiveCall: (call) =>
+        set((state) => {
+          if (call.status === "ended") {
+            const next = { ...state.dmActiveCalls };
+            delete next[call.channelId];
+            return { dmActiveCalls: next };
+          }
+          return {
+            dmActiveCalls: {
+              ...state.dmActiveCalls,
+              [call.channelId]: call,
+            },
+          };
+        }),
+      removeDmActiveCall: (channelId) =>
+        set((state) => {
+          const next = { ...state.dmActiveCalls };
+          delete next[channelId];
+          return { dmActiveCalls: next };
+        }),
+      setHandoffNotice: (handoffNotice) => set({ handoffNotice }),
       addRoomInvite: (invite) =>
         set((state) => {
           const filtered = state.roomInvites.filter(
@@ -541,6 +572,8 @@ export const useHubStore = create<HubState>()(
           incomingCall: null,
           outgoingCall: null,
           activeCallId: null,
+          dmActiveCalls: {},
+          handoffNotice: null,
           isConnected: false,
           inVoiceCall: false,
           callStageMode: 'hidden',

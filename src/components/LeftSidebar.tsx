@@ -109,7 +109,13 @@ export function LeftSidebar({ onNavigate }: { onNavigate?: () => void }) {
   const screenBusy = useMediaState((s) => s.screenBusy);
   const isWebcamActive = useHubStore((s) => s.isWebcamActive);
   const isScreenSharing = useHubStore((s) => s.isScreenSharing);
+  const dmActiveCalls = useHubStore((s) => s.dmActiveCalls);
   const profiles = useProfiles();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const [sidebarTab, setSidebarTab] = useState<"friends" | "rooms">(
     activeContext?.type === "room" ? "rooms" : "friends",
@@ -488,6 +494,16 @@ export function LeftSidebar({ onNavigate }: { onNavigate?: () => void }) {
                     Object.values(participants).find(
                       (p) => p.clientId === friend.id,
                     )?.profile?.avatar;
+                  const activeCallForFriend = Object.values(dmActiveCalls).find(
+                    (c) =>
+                      ((friend.channelId && c.channelId === friend.channelId) ||
+                        c.startedBy === friend.id) &&
+                      (c.status === "ringing" || c.status === "active") &&
+                      new Date(c.expiresAt).getTime() > nowMs,
+                  );
+                  const showJoinIndicator =
+                    Boolean(activeCallForFriend) &&
+                    !(inVoiceCall && isSelected);
                   return (
                     <button
                       key={friend.id}
@@ -526,11 +542,21 @@ export function LeftSidebar({ onNavigate }: { onNavigate?: () => void }) {
                           {friend.nickname}
                         </p>
                         <p className="truncate text-micro text-muted-foreground">
-                          {friend.customStatus ||
-                            (PRESENCE_LABEL[friend.presence] ??
-                              PRESENCE_LABEL.offline)}
+                          {showJoinIndicator
+                            ? "Chamada em andamento"
+                            : friend.customStatus ||
+                              (PRESENCE_LABEL[friend.presence] ??
+                                PRESENCE_LABEL.offline)}
                         </p>
                       </div>
+                      {showJoinIndicator && (
+                        <span
+                          title="Chamada em andamento — clique para abrir e entrar"
+                          className="shrink-0 inline-flex items-center justify-center size-6 rounded-full bg-success/15 border border-success/40 text-success animate-pulse"
+                        >
+                          <PhoneCall className="size-3" />
+                        </span>
+                      )}
                     </button>
                   );
                 })}
