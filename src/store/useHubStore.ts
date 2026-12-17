@@ -245,6 +245,7 @@ export interface HubState {
   setClientId: (id: string) => void;
   setAvatarColor: (color: string) => void;
   setRoomId: (id: string) => void;
+  setRecentRooms: (rooms: string[]) => void;
   addRecentRoom: (room: string) => void;
   removeRecentRoom: (room: string) => void;
   setNickname: (name: string) => void;
@@ -590,13 +591,23 @@ export const useHubStore = create<HubState>()(
         set({ roomId: id });
         get().addRecentRoom(id);
       },
+      setRecentRooms: (rooms) => {
+        const unique = Array.from(
+          new Set(
+            rooms
+              .map((r) => r.toLowerCase().replace(/[^a-z0-9-]/g, ""))
+              .filter(Boolean),
+          ),
+        ).slice(0, 30);
+        set({ recentRooms: unique });
+      },
       addRecentRoom: (room) => {
         if (!room || !room.trim()) return;
         const normalized = room.toLowerCase().replace(/[^a-z0-9-]/g, '');
         if (!normalized) return;
         set((state) => {
           const filtered = state.recentRooms.filter((r) => r !== normalized);
-          return { recentRooms: [normalized, ...filtered].slice(0, 10) };
+          return { recentRooms: [normalized, ...filtered].slice(0, 30) };
         });
       },
       removeRecentRoom: (room) => {

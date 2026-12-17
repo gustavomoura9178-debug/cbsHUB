@@ -75,7 +75,6 @@ export function LeftSidebar({ onNavigate }: { onNavigate?: () => void }) {
     activeFriend,
     activeContext,
     recentRooms,
-    removeRecentRoom,
     isMuted,
     isDeafened,
     isLocalSpeaking,
@@ -92,7 +91,6 @@ export function LeftSidebar({ onNavigate }: { onNavigate?: () => void }) {
       activeFriend: state.activeFriend,
       activeContext: state.activeContext,
       recentRooms: state.recentRooms,
-      removeRecentRoom: state.removeRecentRoom,
       isMuted: state.isMuted,
       isDeafened: state.isDeafened,
       isLocalSpeaking: state.isLocalSpeaking,
@@ -723,7 +721,9 @@ export function LeftSidebar({ onNavigate }: { onNavigate?: () => void }) {
                       <button
                         type="button"
                         aria-label={`Remover sala ${slug}`}
-                        onClick={() => removeRecentRoom(slug)}
+                        onClick={() =>
+                          void webrtcEngine.removeRecentRoomFromHistory(slug)
+                        }
                         className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-muted-foreground hover:text-destructive transition-opacity"
                       >
                         <X className="size-3" />

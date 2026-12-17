@@ -102,6 +102,12 @@ export type DbRoomRow = {
   created_at: string;
 };
 
+export type DbUserRecentRoomRow = {
+  user_id: string;
+  room_id: string;
+  last_visited_at: string;
+};
+
 export type DbRoomMessageRow = {
   id: string;
   room_id: string;
@@ -283,6 +289,26 @@ export type Database = {
           name?: string;
         };
         Relationships: [];
+      };
+      user_recent_rooms: {
+        Row: DbUserRecentRoomRow;
+        Insert: {
+          user_id: string;
+          room_id: string;
+          last_visited_at?: string;
+        };
+        Update: {
+          last_visited_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "user_recent_rooms_room_id_fkey";
+            columns: ["room_id"];
+            isOneToOne: false;
+            referencedRelation: "rooms";
+            referencedColumns: ["id"];
+          },
+        ];
       };
       room_messages: {
         Row: DbRoomMessageRow;

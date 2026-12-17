@@ -259,6 +259,7 @@ class WebRTCEngine {
 
     await Promise.allSettled([
       this.refreshFriends(),
+      this.loadRecentRooms(userId),
       this.loadActiveDmCalls(),
       loadCloudSettings(userId),
       soundboardEngine.loadAllClips().then(() => {
@@ -806,6 +807,55 @@ class WebRTCEngine {
     return channelId;
   }
 
+  public async loadRecentRooms(userId: string): Promise<void> {
+    const { data, error } = await supabase
+      .from("user_recent_rooms")
+      .select(
+        "last_visited_at, room:rooms(id, slug, name, created_by, created_at)",
+      )
+      .eq("user_id", userId)
+      .order("last_visited_at", { ascending: false })
+      .limit(30);
+
+    if (error || !data) return;
+
+    const slugs: string[] = [];
+    for (const row of data) {
+      const joined = Array.isArray(row.room) ? row.room[0] : row.room;
+      const slug = joined?.slug;
+      if (typeof slug === "string" && slug.trim()) {
+        slugs.push(slug.trim());
+      }
+    }
+    useHubStore.getState().setRecentRooms(slugs);
+  }
+
+  public async removeRecentRoomFromHistory(slug: string): Promise<void> {
+    const normalized = this.normalizeRoomSlug(slug);
+    useHubStore.getState().removeRecentRoom(normalized || slug);
+
+    const userId = useHubStore.getState().authUserId;
+    if (!userId || !normalized) return;
+
+    try {
+      const { data: roomRow } = await supabase
+        .from("rooms")
+        .select("id")
+        .eq("slug", normalized)
+        .maybeSingle();
+
+      if (roomRow?.id) {
+        await supabase
+          .from("user_recent_rooms")
+          .delete()
+          .eq("user_id", userId)
+          .eq("room_id", roomRow.id);
+      }
+    } catch {
+      /* ignore transient network errors */
+    }
+  }
+
   public normalizeRoomSlug(input: string): string {
     return input
       .trim()
@@ -907,6 +957,19 @@ class WebRTCEngine {
 
     const currentStore = useHubStore.getState();
     currentStore.addRecentRoom(slug);
+    if (!roomId.startsWith("room:")) {
+      void supabase
+        .from("user_recent_rooms")
+        .upsert(
+          {
+            user_id: userId,
+            room_id: roomId,
+            last_visited_at: new Date().toISOString(),
+          },
+          { onConflict: "user_id,room_id" },
+        )
+        .then(() => {}, () => {});
+    }
     currentStore.setActiveContext({
       type: "room",
       roomId,
