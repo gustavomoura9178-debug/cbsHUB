@@ -1,5 +1,6 @@
 import { validateNotice, callToastXml } from "./notifications";
 import { BackgroundNotice } from "./background";
+import { IslandBridge } from "./islandBridge";
 import {
   trustedRenderer,
   externalLink,
@@ -24,7 +25,11 @@ import path from "node:path";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import * as electronUpdater from "electron-updater";
-import type { AppUpdateState } from "../src/types/cbshub";
+import type {
+  AppUpdateState,
+  IslandCallStatePayload,
+  IslandMessagePayload,
+} from "../src/types/cbshub";
 
 const autoUpdater =
   electronUpdater.autoUpdater ||
@@ -51,6 +56,14 @@ let updaterWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let quitting = false;
 let trayCallState = { inVoiceCall: false, reconnecting: false };
+const islandBridge = new IslandBridge({
+  onFocusWindow: () => restoreWindow(),
+  onCommand: (action) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("cbs:island-command", action);
+    }
+  },
+});
 const noticePath = () =>
   path.join(app.getPath("userData"), "desktop-notice.json");
 let noticeAcknowledged = false;
@@ -161,6 +174,7 @@ app.on("second-instance", () => {
 });
 app.on("before-quit", () => {
   quitting = true;
+  islandBridge.stop();
   if (updaterWindow && !updaterWindow.isDestroyed()) {
     updaterWindow.destroy();
     updaterWindow = null;
@@ -182,7 +196,10 @@ function allowedSender(
 function allowedUpdaterSender(
   event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent,
 ): boolean {
-  if (!event.senderFrame || !trustedRenderer(event.senderFrame.url, rendererUrl)) {
+  if (
+    !event.senderFrame ||
+    !trustedRenderer(event.senderFrame.url, rendererUrl)
+  ) {
     return false;
   }
   const fromMain =
@@ -347,7 +364,9 @@ ipcMain.handle("cbs:notify", (event, input: unknown) => {
         title: request.title,
         body: request.body,
         icon: iconPath,
-        ...(useToastXml && request.kind === "call" && process.platform === "win32"
+        ...(useToastXml &&
+        request.kind === "call" &&
+        process.platform === "win32"
           ? { toastXml: callToastXml(request.title, request.body) }
           : {}),
         ...(request.kind === "call" && process.platform === "darwin"
@@ -385,7 +404,9 @@ ipcMain.handle("cbs:notify", (event, input: unknown) => {
     }
   };
 
-  showNativeNotification(request.kind === "call" && process.platform === "win32");
+  showNativeNotification(
+    request.kind === "call" && process.platform === "win32",
+  );
   return true;
 });
 
@@ -751,6 +772,16 @@ ipcMain.on("cbs:tray-state", (event, state: unknown) => {
   refreshTrayMenu();
 });
 
+ipcMain.on("cbs:island-state", (event, state: unknown) => {
+  if (!allowedSender(event) || !state || typeof state !== "object") return;
+  islandBridge.sendState(state as IslandCallStatePayload);
+});
+
+ipcMain.on("cbs:island-message", (event, message: unknown) => {
+  if (!allowedSender(event) || !message || typeof message !== "object") return;
+  islandBridge.sendMessage(message as IslandMessagePayload);
+});
+
 ipcMain.handle("cbs:desktop-state", (event) => {
   if (!allowedSender(event)) throw Error("Origem IPC não autorizada.");
   return {
@@ -904,6 +935,7 @@ if (primaryInstance)
       startedViaAutostart && Boolean(tray && !tray.isDestroyed());
     createWindow(shouldStartHidden);
     refreshTrayMenu();
+    islandBridge.start();
     setupAutoUpdater();
     if (app.isPackaged && autoUpdater) {
       setTimeout(() => {
