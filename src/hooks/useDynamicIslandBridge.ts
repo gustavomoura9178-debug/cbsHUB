@@ -1,7 +1,11 @@
 import { useEffect } from "react";
 import { useHubStore, type HubState } from "../store/useHubStore";
 import { webrtcEngine } from "../lib/webrtcEngine";
-import type { IslandCallStatePayload } from "../types/cbshub";
+import type {
+  IslandCallStatePayload,
+  IslandRingingCallPayload,
+  SignalingCallData,
+} from "../types/cbshub";
 
 function resolveCallRoomName(state: HubState): string {
   if (state.activeContext?.type === "room") {
@@ -17,6 +21,19 @@ function resolveCallRoomName(state: HubState): string {
     return `#${state.roomId}`;
   }
   return "cbsHUB";
+}
+
+function mapRingingCall(
+  call: SignalingCallData | null,
+): IslandRingingCallPayload | null {
+  if (!call) return null;
+  return {
+    id: call.id,
+    peer_name: call.peerNickname || "Amigo",
+    avatar_color: call.peerAvatarColor || null,
+    with_video: Boolean(call.withVideo),
+    channel_id: call.channelId || null,
+  };
 }
 
 function buildIslandState(state: HubState): IslandCallStatePayload {
@@ -52,12 +69,14 @@ function buildIslandState(state: HubState): IslandCallStatePayload {
     deafened: Boolean(state.isDeafened),
     screen_sharing: Boolean(state.isScreenSharing),
     participants: inCallParticipants,
+    incoming_call: mapRingingCall(state.incomingCall),
+    outgoing_call: mapRingingCall(state.outgoingCall),
   };
 }
 
 /**
- * Sincroniza estado de chamadas (Salas e DMs 1:1) e novas mensagens com o Dynamic Island Win
- * via IPC do Electron sem causar re-renders na árvore do App.
+ * Sincroniza estado de chamadas (Salas, DMs 1:1 e chamadas tocando) e novas mensagens
+ * com o Dynamic Island Win via IPC do Electron sem causar re-renders na árvore do App.
  */
 export function useDynamicIslandBridge(): void {
   useEffect(() => {
@@ -66,11 +85,16 @@ export function useDynamicIslandBridge(): void {
 
     let lastSerialized = "";
     let lastMessageId = "";
+    let lastRoomInviteId = "";
 
     const initialState = useHubStore.getState();
     const initialMsgs = initialState.messages;
     if (initialMsgs.length > 0) {
       lastMessageId = initialMsgs[initialMsgs.length - 1].id;
+    }
+    if (initialState.roomInvites.length > 0) {
+      lastRoomInviteId =
+        initialState.roomInvites[initialState.roomInvites.length - 1].id;
     }
 
     const pushIfChanged = (state: HubState) => {
@@ -107,6 +131,19 @@ export function useDynamicIslandBridge(): void {
           lastMessageId = latest.id;
         }
       }
+
+      if (api.sendIslandMessage && state.roomInvites.length > 0) {
+        const latestInvite = state.roomInvites[state.roomInvites.length - 1];
+        if (latestInvite.id !== lastRoomInviteId) {
+          lastRoomInviteId = latestInvite.id;
+          api.sendIslandMessage({
+            sender: latestInvite.senderNickname || "Convite de sala",
+            text: `Convidou você para a sala #${latestInvite.slug}`,
+            channel: `#${latestInvite.slug}`,
+            timestamp: Math.floor(latestInvite.createdAt / 1000),
+          });
+        }
+      }
     });
 
     const unsubscribeCommands = api.onIslandCommand?.((action) => {
@@ -118,7 +155,14 @@ export function useDynamicIslandBridge(): void {
           webrtcEngine.toggleDeafen();
           break;
         case "leave_call":
+        case "cancel_call":
           webrtcEngine.leaveVoiceCall();
+          break;
+        case "accept_call":
+          void webrtcEngine.acceptIncomingCall();
+          break;
+        case "reject_call":
+          void webrtcEngine.rejectIncomingCall();
           break;
         case "toggle_screen_share": {
           const st = useHubStore.getState();

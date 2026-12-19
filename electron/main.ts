@@ -56,8 +56,17 @@ let updaterWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let quitting = false;
 let trayCallState = { inVoiceCall: false, reconnecting: false };
+const notices = new Map<string, Notification>();
+const seenNotices = new Set<string>();
+let lastNotice = 0;
 const islandBridge = new IslandBridge({
   onFocusWindow: () => restoreWindow(),
+  onCallDecision: () => {
+    for (const notice of notices.values()) {
+      notice.close();
+    }
+    notices.clear();
+  },
   onCommand: (action) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("cbs:island-command", action);
@@ -313,10 +322,6 @@ function createWindow(startHidden = false): void {
   });
 }
 
-const notices = new Map<string, Notification>();
-const seenNotices = new Set<string>();
-let lastNotice = 0;
-
 function resolveBrandIcon(fileName: string): string | undefined {
   const iconPath = path.join(
     app.getAppPath(),
@@ -346,6 +351,15 @@ ipcMain.handle("cbs:notify", (event, input: unknown) => {
   // chamadas sempre notificam (mesmo minimizado ou na bandeja).
   if (request.kind !== "call" && isWindowFocusedVisible) {
     return false;
+  }
+
+  if (request.kind === "friend") {
+    islandBridge.sendMessage({
+      sender: request.title,
+      text: request.body,
+      channel: "cbsHUB",
+      timestamp: Math.floor(Date.now() / 1000),
+    });
   }
 
   if (Date.now() - lastNotice < 800) return false;
