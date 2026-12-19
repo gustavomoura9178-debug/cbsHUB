@@ -3,6 +3,7 @@ import type {
   IslandCallStatePayload,
   IslandCommandAction,
   IslandMessagePayload,
+  IslandRingingCallPayload,
 } from "../src/types/cbshub";
 
 const ISLAND_HOST = "127.0.0.1";
@@ -16,11 +17,36 @@ const ALLOWED_ACTIONS = new Set<IslandCommandAction>([
   "leave_call",
   "focus_window",
   "toggle_screen_share",
+  "accept_call",
+  "reject_call",
+  "cancel_call",
 ]);
 
 interface IslandBridgeCallbacks {
   onFocusWindow: () => void;
   onCommand: (action: IslandCommandAction) => void;
+  onCallDecision?: (
+    action: "accept_call" | "reject_call" | "cancel_call",
+  ) => void;
+}
+
+function sanitizeRingingCall(
+  raw: IslandRingingCallPayload | null | undefined,
+): IslandRingingCallPayload | null {
+  if (!raw || typeof raw !== "object" || !raw.id) return null;
+  return {
+    id: String(raw.id).slice(0, 120),
+    peer_name: String(raw.peer_name || "Amigo").slice(0, 60),
+    avatar_color:
+      typeof raw.avatar_color === "string"
+        ? raw.avatar_color.slice(0, 40)
+        : null,
+    with_video: Boolean(raw.with_video),
+    channel_id:
+      typeof raw.channel_id === "string"
+        ? raw.channel_id.slice(0, 120)
+        : null,
+  };
 }
 
 /**
@@ -55,6 +81,12 @@ export class IslandBridge {
     }
   }
 
+  public isConnected(): boolean {
+    return Boolean(
+      this.socket && !this.socket.destroyed && this.socket.writable,
+    );
+  }
+
   public sendState(payload: IslandCallStatePayload): void {
     const line = JSON.stringify({
       type: "state",
@@ -74,6 +106,8 @@ export class IslandBridge {
             screen_sharing: Boolean(p.screen_sharing),
           }))
         : [],
+      incoming_call: sanitizeRingingCall(payload.incoming_call),
+      outgoing_call: sanitizeRingingCall(payload.outgoing_call),
     });
 
     if (line === this.lastStateLine) return;
@@ -169,6 +203,13 @@ export class IslandBridge {
       if (action === "focus_window") {
         this.callbacks.onFocusWindow();
       } else {
+        if (
+          action === "accept_call" ||
+          action === "reject_call" ||
+          action === "cancel_call"
+        ) {
+          this.callbacks.onCallDecision?.(action);
+        }
         this.callbacks.onCommand(action);
       }
     } catch {

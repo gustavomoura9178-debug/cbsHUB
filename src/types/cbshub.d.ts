@@ -285,7 +285,10 @@ export type IslandCommandAction =
   | "toggle_deafen"
   | "leave_call"
   | "focus_window"
-  | "toggle_screen_share";
+  | "toggle_screen_share"
+  | "accept_call"
+  | "reject_call"
+  | "cancel_call";
 
 export interface IslandParticipantPayload {
   id: string;
@@ -297,6 +300,14 @@ export interface IslandParticipantPayload {
   screen_sharing: boolean;
 }
 
+export interface IslandRingingCallPayload {
+  id: string;
+  peer_name: string;
+  avatar_color: string | null;
+  with_video: boolean;
+  channel_id: string | null;
+}
+
 export interface IslandCallStatePayload {
   in_call: boolean;
   room_name: string;
@@ -304,6 +315,8 @@ export interface IslandCallStatePayload {
   deafened: boolean;
   screen_sharing: boolean;
   participants: IslandParticipantPayload[];
+  incoming_call?: IslandRingingCallPayload | null;
+  outgoing_call?: IslandRingingCallPayload | null;
 }
 
 export interface IslandMessagePayload {
